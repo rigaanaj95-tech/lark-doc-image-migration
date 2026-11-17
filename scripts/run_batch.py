@@ -5,11 +5,76 @@ import os
 import subprocess
 import time
 
-from fetch_doc import RATE_LIMIT_BACKOFF
+from doc_model import parse, read_document
+from fetch_doc import RATE_LIMIT_BACKOFF, fetch
 from migration_state import (PLAN_VERSION, cli_env, cli_payload, error_category,
                              exclusive_lock, fingerprint, load_json, write_json)
+from plan_media_inserts import build_plan as media_build_plan
 
 BATCH_VERSION = 2
+
+
+def reconcile_insert_jobs(jobs, plan, source_root, live_document, log):
+    """Reconcile an immutable insert plan against the live target document.
+
+    Gaps whose media already exist externally (for example a manual single-task
+    test) are skipped. Any anchor/content drift or unverified target media stops
+    the batch instead of writing against a stale plan.
+    """
+    target_id = plan.get("target_id") if isinstance(plan, dict) else None
+    if target_id and live_document.get("document_id") != target_id:
+        raise SystemExit("preflight fetched a different document than the plan target")
+    fresh = media_build_plan(source_root, parse(live_document["content"]))
+    if fresh.get("skipped"):
+        raise SystemExit(
+            "preflight: live target media is not a verified prefix of the source; "
+            f"inspect the document before writing: {fresh['skipped']}")
+    if fresh.get("warnings"):
+        raise SystemExit(f"preflight: live target produced media warnings: {fresh['warnings']}")
+    if fresh.get("manual_replaces"):
+        raise SystemExit(
+            "preflight: live target has gaps without paragraph anchors; regenerate "
+            "the plan and apply manual replacements before running the batch")
+    fresh_by_ref = {
+        item["path"]: item
+        for key in ("cell_inserts", "top_inserts")
+        for item in fresh.get(key, [])
+    }
+    old_refs = {job["ref"] for job in jobs}
+    unexpected = sorted(set(fresh_by_ref) - old_refs)
+    if unexpected:
+        raise SystemExit(
+            "preflight: live target requires inserts absent from the original plan; "
+            f"regenerate the plan instead of reusing it: {unexpected}")
+    pending, skipped = [], []
+    for job in jobs:
+        item = fresh_by_ref.get(job["ref"])
+        if item is None:
+            skipped.append(job)
+            continue
+        if item["anchor"] != job["block_id"] or item["content"] != job["content"]:
+            raise SystemExit(
+                f"preflight: target drifted at {job['ref']}; the live anchor or media "
+                "differs from the plan, so re-fetch the target and regenerate the insert plan")
+        pending.append(job)
+    return pending, skipped
+
+
+def preflight_insert(doc, jobs, plan, src_path, identity, brand, log):
+    """Fetch the live target and drop jobs whose media are already present."""
+    if not src_path:
+        return jobs, []
+    source = read_document(src_path)
+    log(f"preflight: fetching live target {doc} against source snapshot {src_path}")
+    live_document = fetch(doc, identity=identity, brand=brand, stable=True)["data"]["document"]
+    planned_revision = plan.get("target_revision") if isinstance(plan, dict) else None
+    log(f"preflight: planned revision={planned_revision} "
+        f"live revision={live_document.get('revision_id')}")
+    pending, skipped = reconcile_insert_jobs(
+        jobs, plan, parse(source["content"]), live_document, log)
+    for job in skipped:
+        log(f"preflight skip {job['ref']}: media already present in the live document")
+    return pending, skipped
 
 
 def build_jobs(plan, mode):
@@ -85,7 +150,8 @@ def run_once(cmd, brand):
 
 
 def execute_batch(doc, plan, mode, log_path, result_path, *, identity="user", brand="feishu",
-                  retries=6, delay=0, resume=False, resolution=None, verified_revision=None):
+                  retries=6, delay=0, resume=False, resolution=None, verified_revision=None,
+                  src_path=None):
     jobs = build_jobs(plan, mode)
     if isinstance(plan, dict) and plan.get("target_id") and plan["target_id"] != doc:
         raise SystemExit("plan target document ID does not match --doc")
@@ -101,7 +167,8 @@ def execute_batch(doc, plan, mode, log_path, result_path, *, identity="user", br
                "mode": mode, "plan": fingerprint(plan)}
     with exclusive_lock(str(result_path) + ".lock"):
         state = {"binding": binding, "total": len(jobs), "success": 0, "failed": [],
-                 "done_job_ids": [], "in_flight": None, "revision": revision}
+                 "done_job_ids": [], "in_flight": None, "revision": revision,
+                 "preflight_skipped": []}
         if os.path.exists(result_path):
             if not resume:
                 raise SystemExit("batch journal exists; use --resume with the original plan")
@@ -137,8 +204,17 @@ def execute_batch(doc, plan, mode, log_path, result_path, *, identity="user", br
             with open(log_path, "a", encoding="utf-8") as file:
                 file.write(line + "\n")
 
+        pending_jobs = jobs
+        if mode == "insert":
+            pending_jobs, skipped_jobs = preflight_insert(
+                doc, jobs, plan, src_path, identity, brand, log)
+            skipped_ids = {job["job_id"] for job in skipped_jobs}
+            state["preflight_skipped"] = sorted(
+                set(state.get("preflight_skipped", [])) | skipped_ids)
+            write_json(result_path, state)
+
         sent = False
-        for job in jobs:
+        for job in pending_jobs:
             job_id = job["job_id"]
             if job_id in done:
                 continue
@@ -172,7 +248,8 @@ def execute_batch(doc, plan, mode, log_path, result_path, *, identity="user", br
                 log(f"{job['ref']} {job_id}: {category}: {detail}")
                 raise SystemExit(1)
         write_json(result_path, state)
-        log(f"finished success={len(done)}/{len(jobs)}")
+        skipped_count = len(state.get("preflight_skipped", []))
+        log(f"finished success={len(done)}/{len(jobs)} skipped={skipped_count}")
         return state
 
 
@@ -191,6 +268,9 @@ def main():
     parser.add_argument("--resolve-unknown", nargs=2, metavar=("JOB_ID", "OUTCOME"),
                         help="record applied or not-applied after inspecting the live target; exit")
     parser.add_argument("--verified-revision", type=int)
+    parser.add_argument("--src",
+                        help="source snapshot JSON; enables insert-mode preflight that skips "
+                             "jobs already applied to the live target")
     args = parser.parse_args()
     if args.retries < 1 or args.delay < 0:
         parser.error("retries must be positive and delay non-negative")
@@ -198,7 +278,7 @@ def main():
         execute_batch(args.doc, load_json(args.plan), args.mode, args.log, args.result,
                       identity=args.identity, brand=args.brand, retries=args.retries,
                       delay=args.delay, resume=args.resume, resolution=args.resolve_unknown,
-                      verified_revision=args.verified_revision)
+                      verified_revision=args.verified_revision, src_path=args.src)
     except ValueError as exc:
         raise SystemExit(str(exc))
 

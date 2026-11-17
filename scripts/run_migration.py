@@ -78,7 +78,7 @@ def run_migration(args, wanted):
             raise SystemExit(f"media plan warnings: {plan['warnings']}")
         return plan
 
-    def apply(tag, mode, planner, snapshot):
+    def apply(tag, mode, planner, snapshot, src_path=None):
         plan_path = workdir / f"{tag}_plan.json"
         result_path = workdir / f"{tag}_result.json"
         digest = checkpoint["plans"].get(tag)
@@ -99,8 +99,9 @@ def run_migration(args, wanted):
                 raise SystemExit(f"checkpointed plan changed: {plan_path}")
         print(f"[batch] plan={plan_path} result={result_path}", flush=True)
         result = execute_batch(checkpoint["target_id"], plan, mode, workdir / f"{tag}.log",
-                               result_path, retries=args.retries, delay=args.delay, resume=args.resume)
-        return fetch_target() if result["success"] else snapshot
+                               result_path, retries=args.retries, delay=args.delay, resume=args.resume,
+                               src_path=src_path)
+        return fetch_target() if result["success"] or result.get("preflight_skipped") else snapshot
 
     def check(target, *, spacing=False, special=False):
         errors = verify(src, target, spacing=spacing, special=special)
@@ -128,7 +129,7 @@ def run_migration(args, wanted):
                 raise SystemExit("manual media replacement did not resolve all positions")
             return plan
 
-        snapshot = apply("insert", "insert", inserts, snapshot)
+        snapshot = apply("insert", "insert", inserts, snapshot, src_path=workdir / "src.json")
         _, target = snapshot
         check(target)
         mark("media")
