@@ -1,105 +1,91 @@
 #!/usr/bin/env python3
-"""Strip hyperlinks, @person, @doc from target doc blocks.
-
-Reads a doc XML dump (--tgt) and outputs a plan (--out) of block_replace jobs.
-Handles p/td/th/li containers (li covers list items inside table cells).
-Safe nesting: uses ET.toxml per-element so nested tags are preserved.
-
-Usage:
-  python3 plan_special_cleanup.py --tgt /tmp/tgt_with_ids.json --out /tmp/special_cleanup.json
-
-Cleanup rules:
-  <a href="...">inner</a>                  → inner  (preserves inner formatting like <b>)
-  <cite type="user" user-name="X" ...>     → X      (preserves plain name)
-  <cite type="doc" title="T" ...>          → T      (preserves plain doc title)
-
-Output JSON shape:
-  [{"block_id": "...", "tag": "p|td|th|li", "content": "<p>...</p>",
-    "had_a": bool, "had_user": bool, "had_doc": bool, "leftover": []}, ...]
-
-leftover should be empty after run — if not, some nested tag was missed.
-"""
-import json, re
+"""Plan disjoint replacements for links, user mentions and document mentions."""
 import argparse
+import copy
 import xml.etree.ElementTree as ET
 
-TARGET_TAGS = {"p", "td", "th", "li"}
-SPECIAL_MARKERS = ("<a ", "<a>", 'type="user"', 'type="doc"')
+from doc_model import MEDIA_TAGS, inline_text, parse, read_document, special_tag
+from migration_state import bind_plan, write_json
+from plan_media_inserts import strip_ids
+
+TARGET_TAGS = {"p", "td", "th", "li", "title", *(f"h{n}" for n in range(1, 10))}
+RESOURCE_TAGS = {*MEDIA_TAGS, "source", "whiteboard", "sheet", "bitable", "task",
+                 "synced_reference", "synced_source"}
 
 
-def strip_a(text):
-    return re.sub(r'<a\b[^>]*>(.*?)</a>', r'\1', text, flags=re.S)
+def clean(el):
+    """Unwrap links while preserving children and text on both sides."""
+    for child in list(el):
+        clean(child)
+    for child in reversed(list(el)):
+        if not special_tag(child):
+            continue
+        index = list(el).index(child)
+        previous = el[index - 1] if index else None
+        text = inline_text(child) if child.tag == "cite" else child.text or ""
+        children = list(child) if child.tag == "a" else []
+        if not children:
+            text += child.tail or ""
+        if previous is None:
+            el.text = (el.text or "") + text
+        else:
+            previous.tail = (previous.tail or "") + text
+        el.remove(child)
+        for offset, item in enumerate(children):
+            el.insert(index + offset, item)
+        if children:
+            children[-1].tail = (children[-1].tail or "") + (child.tail or "")
 
 
-def strip_cite_user(text):
-    def repl(m):
-        n = re.search(r'user-name="([^"]*)"', m.group(0))
-        return n.group(1) if n else ""
-    return re.sub(r'<cite\b[^>]*type="user"[^>]*/?>(?:</cite>)?', repl, text)
+def build_plan(root):
+    parents = {child: el for el in root.iter() for child in el}
+    chosen = set()
+    for el in root.iter():
+        if not special_tag(el):
+            continue
+        current = parents[el]
+        while current.tag not in TARGET_TAGS or not current.get("id"):
+            current = parents.get(current)
+            if current is None:
+                raise ValueError("special tag has no supported block with an ID")
+        chosen.add(current)
 
-
-def strip_cite_doc(text):
-    def repl(m):
-        n = re.search(r'title="([^"]*)"', m.group(0))
-        return n.group(1) if n else ""
-    return re.sub(r'<cite\b[^>]*type="doc"[^>]*/?>(?:</cite>)?', repl, text)
-
-
-def clean(text):
-    return strip_cite_doc(strip_cite_user(strip_a(text)))
+    jobs = []
+    for el in root.iter():
+        if el not in chosen:
+            continue
+        ancestor = parents[el]
+        while ancestor is not None and ancestor not in chosen:
+            ancestor = parents.get(ancestor)
+        if ancestor is not None:
+            continue
+        if any(child.tag in RESOURCE_TAGS for child in el.iter()):
+            raise ValueError("special cleanup would replace a block containing existing resources")
+        replacement = copy.deepcopy(el)
+        strip_ids(replacement)
+        clean(replacement)
+        replacement.tail = None
+        leftover = [child.tag for child in replacement.iter() if special_tag(child)]
+        jobs.append({"block_id": el.get("id"), "tag": el.tag,
+                     "content": ET.tostring(replacement, encoding="unicode"),
+                     "leftover": leftover})
+    return jobs
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--tgt", required=True, help="target doc JSON from docs +fetch --detail with-ids")
-    ap.add_argument("--out", required=True, help="output plan JSON path")
-    args = ap.parse_args()
-
-    doc = json.load(open(args.tgt, encoding="utf-8"))
-    root = ET.fromstring("<root>" + doc["data"]["document"]["content"] + "</root>")
-
-    # collect blocks that need cleanup
-    elements = []
-    for el in root.iter():
-        if el.tag not in TARGET_TAGS or not el.get("id"):
-            continue
-        raw = ET.tostring(el, encoding="unicode")
-        if any(m in raw for m in SPECIAL_MARKERS):
-            elements.append(el)
-
-    print(f"plan_special_cleanup: {len(elements)} blocks need cleanup")
-
-    jobs = []
-    for el in elements:
-        tag = el.tag
-        bid = el.get("id")
-        raw = ET.tostring(el, encoding="unicode")
-        open_tag = re.match(r"<" + tag + r"\b([^>]*)>", raw).group(1)
-        open_tag_no_id = re.sub(r'\s*id="[^"]*"', "", open_tag)
-        inner = raw[raw.index(">") + 1:raw.rindex(f"</{tag}>")]
-        new_inner = clean(inner)
-        leftover = re.findall(r'(<a\b|<cite\b[^>]*type="(?:user|doc)")', new_inner)
-        jobs.append({
-            "block_id": bid,
-            "tag": tag,
-            "content": f"<{tag}{open_tag_no_id}>{new_inner}</{tag}>",
-            "had_a": "<a " in raw or "<a>" in raw,
-            "had_user": 'type="user"' in raw,
-            "had_doc": 'type="doc"' in raw,
-            "leftover": leftover,
-        })
-
-    json.dump(jobs, open(args.out, "w"), ensure_ascii=False, indent=2)
-
-    tags = {}
-    for j in jobs:
-        tags[j["tag"]] = tags.get(j["tag"], 0) + 1
-    leftover_total = sum(len(j["leftover"]) for j in jobs)
-    print(f"  by container: {tags}")
-    print(f"  <a>: {sum(1 for j in jobs if j['had_a'])}")
-    print(f"  cite user: {sum(1 for j in jobs if j['had_user'])}")
-    print(f"  cite doc: {sum(1 for j in jobs if j['had_doc'])}")
-    print(f"  leftover after clean: {leftover_total}", "✓" if leftover_total == 0 else "⚠️ need manual fix")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tgt", required=True)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    target = read_document(args.tgt)
+    try:
+        jobs = build_plan(parse(target["content"]))
+    except ValueError as exc:
+        raise SystemExit(f"special cleanup planning failed: {exc}")
+    if any(job["leftover"] for job in jobs):
+        raise SystemExit("special cleanup plan contains unresolved tags")
+    write_json(args.out, bind_plan({"replaces": jobs}, target))
+    print(f"special cleanup replacements: {len(jobs)}")
 
 
 if __name__ == "__main__":

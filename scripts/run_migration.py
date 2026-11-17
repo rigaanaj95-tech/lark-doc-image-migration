@@ -1,196 +1,181 @@
 #!/usr/bin/env python3
-"""End-to-end Lark doc media migration orchestrator with checkpoint/resume.
-
-Collapses the six skill stages (fetch -> special-tag cleanup -> media plan/insert ->
-empty-paragraph cleanup -> verify) into one command, eliminating agent round-trips.
-Each stage re-fetches the target before planning because block ids change on writes.
-
-Usage:
-  python3 run_migration.py --src-url <lark_doc> --tgt-url <feishu_doc> \
-      --workdir /tmp/mig [--src-brand lark] [--delay 4] [--resume] \
-      [--allow-warnings] [--skip-special] [--skip-cleanup]
-
-Stage outputs live in --workdir; checkpoint.json records finished stages so an
-interrupted run resumes without redoing successful writes (run_batch --resume also
-skips individual finished refs).
-"""
+"""Run or resume the media migration against two stable document snapshots."""
 import argparse
-import json
-import os
-import subprocess
-import sys
-import time
-import xml.etree.ElementTree as ET
+from pathlib import Path
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-SPECIAL_TAGS = (r"<a\b", r'type="user"', r'type="doc"')
+from doc_model import MEDIA_TAGS, parse, special_tag, structure_error
+from fetch_doc import fetch
+from migration_state import PLAN_VERSION, bind_plan, exclusive_lock, fingerprint, load_json, write_json
+from plan_cleanup import build_plan as cleanup_plan
+from plan_media_inserts import build_plan as media_plan
+from plan_special_cleanup import build_plan as special_plan
+from run_batch import execute_batch
+from verify import verify
 
-
-def run(cmd, **kw):
-    print(f"\n$ {' '.join(cmd)}", flush=True)
-    return subprocess.run(cmd, check=False, capture_output=True, text=True, **kw)
+STAGES = ("fetch", "special", "media", "cleanup", "verify")
 
 
-def py(script, *args):
-    return [sys.executable, os.path.join(SCRIPT_DIR, script), *args]
+def run_migration(args, wanted):
+    workdir = Path(args.workdir)
+    checkpoint_path = workdir / "checkpoint.json"
+    binding = {"version": PLAN_VERSION, "source": args.src_url, "source_brand": args.src_brand,
+               "target": args.tgt_url, "target_brand": "feishu",
+               "skip_special": args.skip_special, "skip_cleanup": args.skip_cleanup}
+    if checkpoint_path.exists():
+        if not args.resume:
+            raise SystemExit("workdir has a checkpoint; use --resume or a new workdir")
+        checkpoint = load_json(checkpoint_path)
+        if checkpoint.get("binding") != binding:
+            raise SystemExit("checkpoint belongs to a different migration or plan version")
+    else:
+        if "fetch" not in wanted or any(workdir.glob("*_result.json")):
+            raise SystemExit("initial fetch requires the fetch stage and a fresh workdir")
+        checkpoint = {"binding": binding, "done": [], "plans": {}}
 
+    def fetch_document(url, brand, filename, expected_id=None, expected_hash=None):
+        response = fetch(url, brand=brand, stable=True, retries=args.retries)
+        document = response["data"]["document"]
+        if expected_id is not None and document["document_id"] != expected_id:
+            raise SystemExit(f"document identity changed for {filename}")
+        if expected_hash is not None and fingerprint(document["content"]) != expected_hash:
+            raise SystemExit("source changed since migration started; review a fresh plan")
+        write_json(workdir / filename, response)
+        return document
 
-def count_special(content):
-    import re
-    return sum(len(re.findall(p, content)) for p in SPECIAL_TAGS)
+    source = fetch_document(args.src_url, args.src_brand, "src.json",
+                            checkpoint.get("source_id"), checkpoint.get("source_hash"))
+    source_hash = fingerprint(source["content"])
+    src = parse(source["content"])
 
+    def fetch_target(filename="tgt.json"):
+        document = fetch_document(args.tgt_url, "feishu", filename, checkpoint.get("target_id"))
+        if source["document_id"] == document["document_id"]:
+            raise SystemExit("source and target are the same document")
+        target = parse(document["content"])
+        mismatch = structure_error(src, target)
+        if mismatch:
+            raise SystemExit(mismatch)
+        return document, target
 
-def table_count(path):
-    content = json.load(open(path, encoding="utf-8"))["data"]["document"]["content"]
-    return len(list(ET.fromstring("<root>" + content + "</root>").iter("table")))
+    snapshot = fetch_target()
+    if "fetch" not in checkpoint["done"]:
+        initial, _ = snapshot
+        checkpoint.update(source_id=source["document_id"], target_id=initial["document_id"],
+                          source_hash=source_hash)
+        checkpoint["done"].append("fetch")
+        write_json(checkpoint_path, checkpoint)
 
+    def mark(stage):
+        checkpoint["done"].append(stage)
+        write_json(checkpoint_path, checkpoint)
+        print(f"[done] {stage}", flush=True)
 
-def load_json(path):
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+    def checked_media(target):
+        plan = media_plan(src, target)
+        if plan["skipped"]:
+            raise SystemExit(f"media plan has unresolved skips: {plan['skipped']}")
+        if plan["warnings"] and not args.allow_warnings:
+            raise SystemExit(f"media plan warnings: {plan['warnings']}")
+        return plan
+
+    def apply(tag, mode, planner, snapshot):
+        plan_path = workdir / f"{tag}_plan.json"
+        result_path = workdir / f"{tag}_result.json"
+        digest = checkpoint["plans"].get(tag)
+        if digest is None:
+            if result_path.exists():
+                raise SystemExit(f"journal without a checkpointed plan: {result_path}")
+            document, target = snapshot
+            revision = document.get("revision_id")
+            if type(revision) is not int or revision < 0:
+                raise SystemExit("stable target fetch did not return a usable revision ID")
+            plan = bind_plan(planner(target), document, source)
+            write_json(plan_path, plan)
+            checkpoint["plans"][tag] = fingerprint(plan)
+            write_json(checkpoint_path, checkpoint)
+        else:
+            plan = load_json(plan_path)
+            if fingerprint(plan) != digest:
+                raise SystemExit(f"checkpointed plan changed: {plan_path}")
+        print(f"[batch] plan={plan_path} result={result_path}", flush=True)
+        result = execute_batch(checkpoint["target_id"], plan, mode, workdir / f"{tag}.log",
+                               result_path, retries=args.retries, delay=args.delay, resume=args.resume)
+        return fetch_target() if result["success"] else snapshot
+
+    def check(target, *, spacing=False, special=False):
+        errors = verify(src, target, spacing=spacing, special=special)
+        if errors:
+            raise SystemExit("verification failed: " + "; ".join(errors[:30]))
+
+    complete = checkpoint["done"]
+    if "special" in wanted and not args.skip_special and "special" not in complete:
+        snapshot = apply("special", "replace",
+                         lambda target: {"replaces": special_plan(target)}, snapshot)
+        _, target = snapshot
+        if any(special_tag(el) for el in target.iter()):
+            raise SystemExit("special cleanup did not remove all special tags")
+        mark("special")
+
+    if "media" in wanted and "media" not in complete:
+        if "insert" not in checkpoint["plans"]:
+            snapshot = apply("manual_replace", "replace",
+                             lambda target: {"replaces": checked_media(target)["manual_replaces"]},
+                             snapshot)
+
+        def inserts(target):
+            plan = checked_media(target)
+            if plan["manual_replaces"]:
+                raise SystemExit("manual media replacement did not resolve all positions")
+            return plan
+
+        snapshot = apply("insert", "insert", inserts, snapshot)
+        _, target = snapshot
+        check(target)
+        mark("media")
+
+    if "cleanup" in wanted and not args.skip_cleanup and "cleanup" not in complete:
+        def cleanup(target):
+            plan = cleanup_plan(src, target)
+            if plan["problems"]:
+                raise SystemExit(f"cleanup plan has unresolved problems: {plan['problems']}")
+            return plan
+
+        snapshot = apply("cleanup", "cleanup", cleanup, snapshot)
+        _, target = snapshot
+        check(target, spacing=True)
+        mark("cleanup")
+
+    if "verify" in wanted:
+        _, target = fetch_target("final.json")
+        check(target, spacing=not args.skip_cleanup, special=not args.skip_special)
+        counts = " ".join(f"{tag}={sum(1 for _ in target.iter(tag))}" for tag in MEDIA_TAGS)
+        print(f"MIGRATION VERIFIED ({counts})", flush=True)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--src-url", required=True)
-    ap.add_argument("--tgt-url", required=True)
-    ap.add_argument("--workdir", required=True)
-    ap.add_argument("--src-brand", default="lark", choices=["lark", "feishu"])
-    ap.add_argument("--delay", type=float, default=4.0)
-    ap.add_argument("--retries", type=int, default=6)
-    ap.add_argument("--resume", action="store_true")
-    ap.add_argument("--allow-warnings", action="store_true",
-                    help="proceed with media batch even when planner emits warnings")
-    ap.add_argument("--skip-special", action="store_true")
-    ap.add_argument("--skip-cleanup", action="store_true")
-    ap.add_argument("--stages", default="all",
-                    help="comma subset: fetch,special,media,cleanup,verify")
-    args = ap.parse_args()
-
-    os.makedirs(args.workdir, exist_ok=True)
-    cp_path = os.path.join(args.workdir, "checkpoint.json")
-    checkpoint = {}
-    if args.resume and os.path.exists(cp_path):
-        checkpoint = load_json(cp_path)
-    wanted = set(args.stages.split(",")) if args.stages != "all" else \
-        {"fetch", "special", "media", "cleanup", "verify"}
-
-    def done(stage):
-        return args.resume and checkpoint.get(stage) == "done"
-
-    def mark(stage):
-        checkpoint[stage] = "done"
-        json.dump(checkpoint, open(cp_path, "w"), ensure_ascii=False, indent=2)
-
-    def batch(plan, mode, tag):
-        result = os.path.join(args.workdir, f"{tag}_result.json")
-        log = os.path.join(args.workdir, f"{tag}.log")
-        cmd = py("run_batch.py", "--doc", args.tgt_url, "--plan", plan,
-                 "--mode", mode, "--log", log, "--result", result,
-                 "--delay", str(args.delay), "--retries", str(args.retries))
-        if args.resume:
-            cmd.append("--resume")
-        r = run(cmd)
-        print(r.stdout[-1500:] if r.stdout else r.stderr[-1500:])
-        if r.returncode != 0:
-            raise SystemExit(f"stage {tag} failed; inspect {result} and re-run with --resume")
-        return result
-
-    src = os.path.join(args.workdir, "src.json")
-    tgt = os.path.join(args.workdir, "tgt.json")
-
-    # Stage 1: validated fetches
-    if "fetch" in wanted and not done("fetch"):
-        r = run(py("fetch_doc.py", "--doc", args.src_url, "--out", src,
-                   "--brand", args.src_brand))
-        if r.returncode != 0:
-            raise SystemExit("source fetch failed (permission? brand?)")
-        r = run(py("fetch_doc.py", "--doc", args.tgt_url, "--out", tgt,
-                   "--brand", "feishu", "--stable"))
-        if r.returncode != 0:
-            raise SystemExit("target fetch failed validation; retry later")
-        s_tables, t_tables = table_count(src), table_count(tgt)
-        print(f"structure gate: source tables={s_tables} target tables={t_tables}")
-        if s_tables != t_tables:
-            raise SystemExit(
-                "table count mismatch — align text structure first (see skill step 1), "
-                "then re-run with --resume")
-        mark("fetch")
-
-    # Stage 2: special-tag cleanup (block_replace), then refetch target
-    if "special" in wanted and not args.skip_special and not done("special"):
-        if count_special(load_json(tgt)["data"]["document"]["content"]) > 0:
-            plan = os.path.join(args.workdir, "special_cleanup.json")
-            r = run(py("plan_special_cleanup.py", "--tgt", tgt, "--out", plan))
-            print(r.stdout)
-            if r.returncode == 0 and os.path.exists(plan) and load_json(plan):
-                batch(plan, "replace", "special")
-                time.sleep(2)
-                run(py("fetch_doc.py", "--doc", args.tgt_url, "--out", tgt,
-                       "--brand", "feishu", "--stable"))
-        else:
-            print("no special tags found, skipping cleanup")
-        mark("special")
-
-    # Stage 3: media plan + insert (cell/top inserts and manual replaces)
-    if "media" in wanted and not done("media"):
-        plan_path = os.path.join(args.workdir, "media_plan.json")
-        r = run(py("plan_media_inserts.py", "--src", src, "--tgt", tgt, "--out", plan_path))
-        print(r.stdout)
-        if r.returncode != 0:
-            raise SystemExit("media planning failed")
-        plan = load_json(plan_path)
-        if plan.get("warnings") and not args.allow_warnings:
-            raise SystemExit("planner warnings present; confirm alignment then re-run --allow-warnings")
-        if plan.get("skipped"):
-            print("UNRESOLVED SKIPS:", json.dumps(plan["skipped"], ensure_ascii=False))
-        if plan.get("manual_replaces"):
-            mr = os.path.join(args.workdir, "manual_replaces.json")
-            json.dump({"replaces": plan["manual_replaces"]}, open(mr, "w"), ensure_ascii=False)
-            batch(mr, "replace", "manual_replace")
-            time.sleep(2)
-            run(py("fetch_doc.py", "--doc", args.tgt_url, "--out", tgt,
-                   "--brand", "feishu", "--stable"))
-            r = run(py("plan_media_inserts.py", "--src", src, "--tgt", tgt, "--out", plan_path))
-            print(r.stdout)
-        insert_plan = {
-            "cell_inserts": load_json(plan_path).get("cell_inserts", []),
-            "top_inserts": load_json(plan_path).get("top_inserts", []),
-        }
-        if insert_plan["cell_inserts"] or insert_plan["top_inserts"]:
-            ip = os.path.join(args.workdir, "insert_plan.json")
-            json.dump(insert_plan, open(ip, "w"), ensure_ascii=False)
-            batch(ip, "insert", "insert")
-            time.sleep(2)
-            run(py("fetch_doc.py", "--doc", args.tgt_url, "--out", tgt,
-                   "--brand", "feishu", "--stable"))
-        mark("media")
-
-    # Stage 4: empty-paragraph cleanup
-    if "cleanup" in wanted and not args.skip_cleanup and not done("cleanup"):
-        cp = os.path.join(args.workdir, "cleanup_plan.json")
-        r = run(py("plan_cleanup.py", "--src", src, "--tgt", tgt, "--out", cp))
-        print(r.stdout)
-        cplan = load_json(cp)
-        if cplan.get("delete") or cplan.get("move"):
-            batch(cp, "cleanup", "cleanup")
-            time.sleep(2)
-            run(py("fetch_doc.py", "--doc", args.tgt_url, "--out", tgt,
-                   "--brand", "feishu", "--stable"))
-        mark("cleanup")
-
-    # Stage 5: verification
-    if "verify" in wanted:
-        final = os.path.join(args.workdir, "final.json")
-        r = run(py("fetch_doc.py", "--doc", args.tgt_url, "--out", final,
-                   "--brand", "feishu", "--stable"))
-        if r.returncode != 0:
-            raise SystemExit("final fetch failed")
-        r = run(py("verify.py", "--src", src, "--tgt", final))
-        print(r.stdout)
-        if r.returncode != 0:
-            raise SystemExit("verification failed; inspect output above")
-        print("\nMIGRATION COMPLETE")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--src-url", required=True)
+    parser.add_argument("--tgt-url", required=True)
+    parser.add_argument("--workdir", required=True)
+    parser.add_argument("--src-brand", default="lark", choices=["lark", "feishu"])
+    parser.add_argument("--delay", type=float, default=4.0)
+    parser.add_argument("--retries", type=int, default=6)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--allow-warnings", action="store_true")
+    parser.add_argument("--skip-special", action="store_true")
+    parser.add_argument("--skip-cleanup", action="store_true")
+    parser.add_argument("--stages", default="all", help="comma-separated subset of " + ",".join(STAGES))
+    args = parser.parse_args()
+    wanted = set(STAGES if args.stages == "all" else args.stages.split(","))
+    if wanted - set(STAGES) or args.retries < 1 or args.delay < 0:
+        parser.error("invalid stages, retries or delay")
+    workdir = Path(args.workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    with exclusive_lock(workdir / "migration.lock"):
+        try:
+            run_migration(args, wanted)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"migration stopped: {exc}")
 
 
 if __name__ == "__main__":
