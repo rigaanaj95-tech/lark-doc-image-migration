@@ -127,6 +127,36 @@ def test_table_column_and_list_only_cell_keep_supported_paths():
     assert [el.tag for el in parse(replacement["content"])] == ["figure", "li"]
 
 
+def test_whiteboard_is_transparent_to_structure_and_gap_alignment():
+    src = parse('<h1 id="a1">一</h1><p>引言</p>'
+                '<whiteboard token="wb-token" width="820" height="544"/>'
+                '<h1 id="a2">二</h1>' + image("a")
+                + '<p>后文</p>' + image("b", 200))
+    tgt = parse('<h1 id="b1">一</h1><p>引言</p>'
+                '<h1 id="b2">二</h1><p id="p2">后文</p>')
+    assert structure_error(src, tgt) is None
+    plan = build_plan(src, tgt)
+    assert plan["skipped"] == [] and plan["manual_replaces"] == []
+    first, second = plan["top_inserts"]
+    assert (first["anchor"], second["anchor"]) == ("b2", "p2")
+    assert [el.tag for el in parse(first["content"])] == ["img"]
+
+
+def test_media_before_first_paragraph_uses_manual_paragraph_replace():
+    left = '<table><tbody><tr><td>'
+    right = '</td></tr></tbody></table>'
+    src = parse(left + image("one") + image("two", 200) + '<p>抖音现状</p>' + right)
+    tgt = parse(left + '<p id="cap">抖音现状</p>' + right)
+    plan = build_plan(src, tgt)
+    assert plan["skipped"] == [] and plan["cell_inserts"] == []
+    job, = plan["manual_replaces"]
+    assert job["block_id"] == "cap" and job["media_count"] == 2
+    replaced = parse(job["content"])
+    assert [el.tag for el in replaced] == ["img", "img", "p"]
+    assert replaced[2].text == "抖音现状"
+    assert all("id" not in el.attrib for el in replaced)
+
+
 def test_special_cleanup_targets_deepest_block_once_and_preserves_escaping():
     root = parse('<table><tr><td id="cell"><ul><li id="item">起'
                  '<a href="https://example.test">链接<b>格式</b></a>'

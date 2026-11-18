@@ -95,6 +95,16 @@ def build_plan(src, tgt):
                 plan["manual_replaces"].append(dict(
                     job, block_id=first_li.get("id"),
                     content=content + ET.tostring(replacement, encoding="unicode")))
+            elif (index == 0 and path != "top-level" and first_block is not None
+                  and first_block.tag == "p" and first_block.get("id")):
+                # Media precede the first paragraph in the source (no leading blank
+                # anchor): replace the paragraph with the media followed by itself.
+                replacement = copy.deepcopy(first_block)
+                strip_ids(replacement)
+                replacement.tail = None
+                plan["manual_replaces"].append(dict(
+                    job, block_id=first_block.get("id"),
+                    content=content + ET.tostring(replacement, encoding="unicode")))
             else:
                 skipped.append({"path": ref, "reason": "no safe target anchor with a block ID"})
     return plan

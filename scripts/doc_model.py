@@ -9,6 +9,11 @@ title h1 h2 h3 h4 h5 h6 h7 h8 h9 p callout blockquote ol ul li hr
 table thead tbody tfoot tr td th colgroup col grid column pre codeblock
 task sheet bitable whiteboard synced_reference synced_source
 """.split())
+# Embedded objects this skill cannot copy across documents (for example
+# whiteboards reference another object by token). They are transparent to
+# structure alignment and gap planning, so a text-only target without them
+# can still receive the migratable img/figure media.
+NON_MIGRATABLE_TAGS = frozenset(("whiteboard",))
 
 
 def read_document(path):
@@ -52,7 +57,8 @@ def structure(el):
     elif el.tag == "col":
         attrs = (el.get("span", "1"),)
     children = tuple(structure(child) for child in el
-                     if child.tag in BLOCK_TAGS and not blank_paragraph(child))
+                     if child.tag in BLOCK_TAGS and not blank_paragraph(child)
+                     and child.tag not in NON_MIGRATABLE_TAGS)
     return el.tag, attrs, inline_text(el, stop_at_blocks=True).strip(), children
 
 
@@ -111,6 +117,8 @@ def positions(container):
     """Each gap follows a non-media block, or precedes the first block."""
     gaps = [(None, [])]
     for child in container:
+        if child.tag in NON_MIGRATABLE_TAGS:
+            continue
         if child.tag in MEDIA_TAGS or blank_paragraph(child):
             gaps[-1][1].append(child)
         else:
