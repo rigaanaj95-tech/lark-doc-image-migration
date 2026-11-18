@@ -7,30 +7,47 @@ from xml.sax.saxutils import escape
 
 from doc_model import (containers, parse, read_document, media_error, media_sequence,
                        positions, structure_error, unsupported_media)
-from migration_state import bind_plan, write_json
+from migration_state import bind_plan, load_json, write_json
 
 
 def attr(value):
     return escape(value, {'"': "&quot;", "'": "&apos;"})
 
 
-def img_tag_xml(img):
-    if not img.get("src"):
+def img_tag_xml(img, local_media=None):
+    token = img.get("src")
+    if not token:
         raise ValueError("img missing src token")
+    fields = ("width", "height", "name", "caption")
+    if local_media is not None:
+        path = local_media.get(token)
+        if not path:
+            raise ValueError(f"no local file downloaded for img token {token}")
+        ref = f'path="@/{path.lstrip("/")}"'
+    else:
+        ref = f'src="{attr(token)}"'
     attrs = " ".join(f'{key}="{attr(img.get(key))}"'
-                     for key in ("src", "width", "height", "name", "caption") if img.get(key))
-    return f"<img {attrs}/>"
+                     for key in fields if img.get(key))
+    return f"<img {ref}{(' ' + attrs) if attrs else ''}/>"
 
 
-def media_tag_xml(el):
+def media_tag_xml(el, local_media=None):
     if el.tag == "img":
-        return img_tag_xml(el)
+        return img_tag_xml(el, local_media)
     sources = el.findall("source")
     if len(sources) != 1 or not sources[0].get("token"):
         raise ValueError("figure must have one source with a token")
     source = sources[0]
+    token = source.get("token")
+    if local_media is not None:
+        path = local_media.get(token)
+        if not path:
+            raise ValueError(f"no local file downloaded for source token {token}")
+        ref = f'path="@/{path.lstrip("/")}"'
+    else:
+        ref = f'token="{attr(token)}"'
     return (f'<figure view-type="{attr(el.get("view-type", "Preview"))}">'
-            f'<source token="{attr(source.get("token"))}" name="{attr(source.get("name", ""))}"/>'
+            f'<source {ref} name="{attr(source.get("name", ""))}"/>'
             '</figure>')
 
 
@@ -39,9 +56,12 @@ def strip_ids(el):
         child.attrib.pop("id", None)
 
 
-def build_plan(src, tgt):
+def build_plan(src, tgt, local_media=None):
     plan = {key: [] for key in ("cell_inserts", "top_inserts", "manual_replaces",
                                "warnings", "skipped")}
+    if local_media is not None:
+        # embedded so an immutable plan and its preflight resolve the same files
+        plan["local_media"] = dict(local_media)
     skipped = plan["skipped"]
     mismatch = structure_error(src, tgt)
     source, target = containers(src), containers(tgt)
@@ -70,7 +90,7 @@ def build_plan(src, tgt):
                 skipped.append({"path": ref, "reason": "partial media matches multiple source positions"})
                 continue
             try:
-                content = "".join(media_tag_xml(el) for el in missing)
+                content = "".join(media_tag_xml(el, local_media) for el in missing)
             except ValueError as exc:
                 skipped.append({"path": ref, "reason": str(exc)})
                 continue
@@ -114,11 +134,23 @@ def main():
     parser.add_argument("--src", required=True)
     parser.add_argument("--tgt", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--media-journal",
+                        help="download_result.json from a preview-based fetch; emits "
+                             "path=\"@local\" media instead of cross-document token copies")
     args = parser.parse_args()
     src, tgt = read_document(args.src), read_document(args.tgt)
-    plan = build_plan(parse(src["content"]), parse(tgt["content"]))
+    local_media = None
+    if args.media_journal:
+        journal = load_json(args.media_journal)
+        if journal.get("failed"):
+            raise SystemExit("media journal has failed downloads; resolve before planning")
+        local_media = {token: item["path"] for token, item in journal["done"].items()}
+    plan = build_plan(parse(src["content"]), parse(tgt["content"]), local_media)
     write_json(args.out, bind_plan(plan, tgt, src))
     for key, jobs in plan.items():
+        if key == "local_media":
+            print(f"{key}: {len(jobs)}")
+            continue
         print(f"{key}: {len(jobs)}")
         if key in ("warnings", "skipped"):
             for job in jobs:

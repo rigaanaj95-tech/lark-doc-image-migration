@@ -24,7 +24,8 @@ def reconcile_insert_jobs(jobs, plan, source_root, live_document, log):
     target_id = plan.get("target_id") if isinstance(plan, dict) else None
     if target_id and live_document.get("document_id") != target_id:
         raise SystemExit("preflight fetched a different document than the plan target")
-    fresh = media_build_plan(source_root, parse(live_document["content"]))
+    fresh = media_build_plan(source_root, parse(live_document["content"]),
+                             plan.get("local_media"))
     if fresh.get("skipped"):
         raise SystemExit(
             "preflight: live target media is not a verified prefix of the source; "

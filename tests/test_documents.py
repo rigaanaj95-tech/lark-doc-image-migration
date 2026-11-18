@@ -36,6 +36,30 @@ def test_consecutive_media_after_correct_repeated_headings():
     assert [el.tag for el in parse(first["content"])] == ["img", "figure"]
 
 
+def test_local_media_mode_emits_paths_and_embeds_mapping():
+    src = parse('<h1>标题</h1>' + image("img-token") + figure("file-token", "a.mp4"))
+    tgt = parse('<h1 id="h">标题</h1><p id="blank"/>')
+    local = {"img-token": "/tmp/mig/img-token.png",
+             "file-token": "/tmp/mig/file-token.mp4"}
+    plan = build_plan(src, tgt, local)
+    assert plan["skipped"] == []
+    assert plan["local_media"] == local
+    job, = plan["top_inserts"]
+    tags = parse(job["content"])
+    assert tags[0].attrib["path"] == "@/tmp/mig/img-token.png"
+    assert "src" not in tags[0].attrib
+    source = tags[1].find("source")
+    assert source.attrib == {"path": "@/tmp/mig/file-token.mp4", "name": "a.mp4"}
+
+
+def test_local_media_mode_fails_closed_when_file_missing():
+    src = parse('<h1>标题</h1>' + image("img-token"))
+    tgt = parse('<h1 id="h">标题</h1><p id="blank"/>')
+    plan = build_plan(src, tgt, {"other-token": "/tmp/mig/other.png"})
+    assert plan["skipped"]
+    assert "no local file" in plan["skipped"][0]["reason"]
+
+
 def test_partial_cell_inserts_only_missing_suffix():
     left = '<table><tbody><tr><td>'
     right = '</td></tr></tbody></table>'
