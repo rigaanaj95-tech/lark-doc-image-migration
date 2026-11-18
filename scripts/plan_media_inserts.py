@@ -77,7 +77,7 @@ def build_plan(src, tgt):
             job = {"path": ref, "content": content, "media_count": len(missing)}
             if existing:
                 anchor = existing[-1]
-            elif previous is not None:
+            elif previous is not None and previous.get("id"):
                 anchor = previous
             else:
                 anchor = next((el for el in right if el.get("id")), None)
@@ -85,25 +85,24 @@ def build_plan(src, tgt):
                 key = "top_inserts" if path == "top-level" else "cell_inserts"
                 plan[key].append(dict(job, anchor=anchor.get("id")))
                 continue
-            first_block = target_positions[1][0] if len(target_positions) > 1 else None
-            first_li = (first_block.find("li") if first_block is not None
-                        and first_block.tag in ("ul", "ol") else None)
-            if index == 0 and path != "top-level" and first_li is not None and first_li.get("id"):
-                replacement = copy.deepcopy(first_li)
+            # No block with an id to insert after (for example the anchor is a
+            # <ul>/<ol> that carries its ids on <li> children, or it is the first
+            # gap). Replace the next identifiable block with the media followed by
+            # the original block.
+            candidate = None
+            if index + 1 < len(target_positions):
+                nxt = target_positions[index + 1][0]
+                if nxt is not None:
+                    if nxt.tag in ("p", "li") and nxt.get("id"):
+                        candidate = nxt
+                    elif nxt.tag in ("ul", "ol"):
+                        candidate = next((el for el in nxt.iter("li") if el.get("id")), None)
+            if candidate is not None:
+                replacement = copy.deepcopy(candidate)
                 strip_ids(replacement)
                 replacement.tail = None
                 plan["manual_replaces"].append(dict(
-                    job, block_id=first_li.get("id"),
-                    content=content + ET.tostring(replacement, encoding="unicode")))
-            elif (index == 0 and path != "top-level" and first_block is not None
-                  and first_block.tag == "p" and first_block.get("id")):
-                # Media precede the first paragraph in the source (no leading blank
-                # anchor): replace the paragraph with the media followed by itself.
-                replacement = copy.deepcopy(first_block)
-                strip_ids(replacement)
-                replacement.tail = None
-                plan["manual_replaces"].append(dict(
-                    job, block_id=first_block.get("id"),
+                    job, block_id=candidate.get("id"),
                     content=content + ET.tostring(replacement, encoding="unicode")))
             else:
                 skipped.append({"path": ref, "reason": "no safe target anchor with a block ID"})
