@@ -33,4 +33,9 @@ python3 scripts/plan_media_inserts.py \
 
 恢复时用原命令加 `--resume`。已确认成功的任务会跳过，限流由脚本退避。出现 `in_flight` 时，先按计划中的块 ID 和内容检查目标，判明这次请求是否完整生效，再按参考文档记录结果。恢复使用原计划和结果文件。
 
+## 已知边界
+
+- 列表项内嵌分栏（`li > grid > column`）与 `li > img` 不在自动计划内，预检会记为 unsupported container。若源文档存在这类媒体，按参考文档「列表项内嵌分栏」手工迁移：先无图重建文字，再用本地 `path=` 图片 `block_replace` 整个父 `li`（跨租户 token 直传会导致整篇 overwrite 报 4000030）。
+- 跨租户下载优先 `LARKSUITE_CLI_BRAND=lark docs +media-preview`；白板只能静态化，ISV `readonly-block` 卡片无法迁移，汇报时需说明。
+
 [结构、核验边界和恢复命令](references/workflow-details.md)
