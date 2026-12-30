@@ -35,7 +35,9 @@ python3 scripts/plan_media_inserts.py \
 
 ## 已知边界
 
-- 列表项内嵌分栏（`li > grid > column`）与 `li > img` 不在自动计划内，预检会记为 unsupported container。若源文档存在这类媒体，按参考文档「列表项内嵌分栏」手工迁移：先无图重建文字，再用本地 `path=` 图片 `block_replace` 整个父 `li`（跨租户 token 直传会导致整篇 overwrite 报 4000030）。
+- 目标为空文档（或结构不一致）时，编排器会在 fetch 阶段直接报 structure mismatch。先按参考文档「空目标整篇重建文字骨架」做一次无图 `overwrite`（去 id、媒体与特殊标签，`a`/`cite` 转纯文字），结构预检通过后再跑迁移。
+- 标题块内嵌分栏（`h1`-`h9 > grid > column`）、列表项内嵌分栏（`li > grid > column`）与 `li > img` 不在自动计划内（`containers()` 只映射顶层 grid 与表格内 grid），预检会记为 unsupported container 并使整份计划 bail。按参考文档「嵌套分栏手工迁移」处理：先无图重建文字，再用本地 `path=` 图片 `block_replace` 整个父标题块或父 `li`（跨租户 token 直传会导致整篇 overwrite 报 4000030）。
+- 本地 `path=` 上传后，图片 `name` 会变成上传文件名（如 `<源token>.png`），与源的 `image.png` 不一致并导致严格核验报 media name differs。可用目标侧 token 对图片块做一次 `block_replace` 对齐 `name`（分栏列内的图片块同样可直替），详见参考文档「图片名元数据对齐」；每次替换后块 token 会变，后续操作前须重新抓取。
 - 跨租户下载优先 `LARKSUITE_CLI_BRAND=lark docs +media-preview`；白板只能静态化，ISV `readonly-block` 卡片无法迁移，汇报时需说明。
 
 [结构、核验边界和恢复命令](references/workflow-details.md)
